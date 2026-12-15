@@ -1541,11 +1541,13 @@ input[type=range] { width: 100%; accent-color: var(--gold); height: 32px; }
     const m = MYD, slot = `${DAYS[V.day]}요일 ${MEAL[V.meal]}`;
     const ks = [["one", "한그릇"], ["soup", "국·찌개"], ["stir", "볶음"], ["grill", "구이·전"], ["braise", "조림·찜"], ["side", "반찬"]];
     $("#my-box").innerHTML = `<div class="grab"></div><h3>${m.id ? "내 메뉴 고치기" : "100개 밖 메뉴 추가"}</h3>
-      <p class="small" style="margin:0">유튜브·만개의레시피에서 찾은 레시피의 재료와 순서를 복사해 붙여 넣음. 이 기기에 저장되고 장보기에도 들어감.</p>
+      <p class="small" style="margin:0">레시피 사이트 링크를 넣고 '가져오기'를 누르면 재료·순서를 채워 줌(유튜브 제외). 안 되면 직접 붙여 넣음. 이 기기에 저장되고 장보기에도 들어감.</p>
       <form class="myf" id="my-form" autocomplete="off">
         <label for="my-n">메뉴 이름</label><input id="my-n" required maxlength="40" value="${esc(m.n)}" placeholder="예: 들기름 막국수">
         <div class="ext" id="my-find"></div>
-        <label for="my-url">레시피 링크 (선택)</label><input id="my-url" type="url" inputmode="url" value="${esc(m.url)}" placeholder="유튜브·만개의레시피 주소 붙여넣기">
+        <label for="my-url">레시피 링크 (선택)</label><input id="my-url" type="url" inputmode="url" value="${esc(m.url)}" placeholder="만개의레시피·컬리·블로그 주소 붙여넣기">
+        <button type="button" class="btn sm" data-act="my-fetch" style="width:100%;margin-top:8px">링크에서 재료·조리 순서 가져오기</button>
+        <div class="prev" id="my-fmsg"></div>
         <div class="two"><div><label for="my-k">종류</label><select id="my-k">${ks.map(([v, l]) => `<option value="${v}"${v === m.k ? " selected" : ""}>${l}</option>`).join("")}</select></div>
           <div><label for="my-base">원문 인분</label><input id="my-base" type="number" min="1" max="20" step="1" inputmode="numeric" value="${esc(m.base)}"></div>
           <div><label for="my-t">총 시간(분)</label><input id="my-t" type="number" min="1" max="300" inputmode="numeric" value="${esc(m.t)}"></div></div>
@@ -1556,6 +1558,114 @@ input[type=range] { width: 100%; accent-color: var(--gold); height: 32px; }
         <button type="button" class="btn" data-act="my-close" style="width:100%;margin-top:8px">닫기</button>
       </form>`;
     myPreview();
+  }
+  /* ===== 레시피 링크 가져오기 =====
+     정적 사이트라 직접 접속은 막힘(CORS) → 공개 변환 서비스(r.jina.ai) 경유
+     1순위: 페이지의 구조화 데이터(schema.org Recipe)
+     2순위: 본문의 '재료'·'조리 순서' 구역 추정
+     유튜브는 영상·설명·댓글 모두 접근 차단돼 지원하지 않음 */
+  const READER = "https://r.jina.ai/";
+  async function readUrl(u, html) {
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 30000);
+    try {
+      const r = await fetch(READER + u, { headers: html ? { "X-Return-Format": "html" } : {}, signal: ctl.signal });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return await r.text();
+    } finally { clearTimeout(tm); }
+  }
+  const strip = s => String(s || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, " ").trim();
+  // 구조화 데이터에서 Recipe 항목 찾기
+  function findLd(html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    for (const s of doc.querySelectorAll('script[type="application/ld+json"]')) {
+      let d; try { d = JSON.parse(s.textContent); } catch (e) { continue; }
+      const q = [d];
+      while (q.length) {
+        const x = q.shift(); if (!x || typeof x !== "object") continue;
+        if (Array.isArray(x)) { q.push(...x); continue; }
+        if (/Recipe/.test([].concat(x["@type"]).join(" "))) return x;
+        if (x["@graph"]) q.push(x["@graph"]);
+      }
+    }
+    return null;
+  }
+  function ldSteps(ins) {
+    const out = [];
+    const walk = x => {
+      if (!x) return;
+      if (typeof x === "string") { strip(x).split(/\n+/).forEach(t => t && out.push(t)); return; }
+      if (Array.isArray(x)) { x.forEach(walk); return; }
+      if (x.itemListElement) { walk(x.itemListElement); return; }
+      if (x.text) out.push(strip(x.text)); else if (x.name) out.push(strip(x.name));
+    };
+    walk(ins); return out.filter(Boolean);
+  }
+  const isoMin = s => { const m = String(s || "").match(/PT(?:(\d+)H)?(?:(\d+)M)?/); return m ? (+m[1] || 0) * 60 + (+m[2] || 0) : 0; };
+  // 마크다운 본문 정리: 그림·링크 주소·굵게 표시 제거
+  const mdClean = s => s.replace(/!\[[^\]]*\]\((?:[^()]|\([^)]*\))*\)/g, "").replace(/\[([^\]]*)\]\((?:[^()]|\([^)]*\))*\)/g, "$1").replace(/\*\*/g, "").replace(/\s*구매\s*$/, "").trim();
+  const QTY = /\d|약간|적당|조금|한\s?(줌|꼬집)|톡톡/;
+  function mdParse(md) {
+    const L = md.split(/\r?\n/).map(mdClean);
+    const ing = [], st = [];
+    let i = L.findIndex(x => /^(#{1,4}\s*)?(\[?필수)?재료/.test(x.replace(/^[*\s]+/, "")) && x.length < 40);
+    if (i >= 0) {
+      for (let j = i + 1; j < L.length && ing.length < 40; j++) {
+        const x = L[j];
+        if (/조리|순서|만드는|과정|Steps|필요한 상품/.test(x) && (/^#/.test(x) || x.length < 30)) break;
+        const b = x.match(/^(?:\[[^\]]*\])?\s*[*-]\s+(.+)/) || x.match(/\]\s*[*-]\s+(.+)/);
+        if (b && QTY.test(b[1]) && b[1].length < 60) ing.push(b[1].trim());
+      }
+    }
+    let k = L.findIndex(x => /(조리|요리)\s*(순서|과정|방법)|만드는\s*(법|방법)|^#+\s*(Steps?|STEP)/.test(x) && x.length < 40);
+    if (k >= 0) {
+      for (let j = k + 1; j < L.length && st.length < 25; j++) {
+        let x = L[j];
+        if (/^#{1,2}\s/.test(x) || /^등록\s|로그인|댓글|공유하기|관련 상품|^\*\s/.test(x)) break;
+        x = x.replace(/^\d+\.\s*/, "");
+        if (/^#{3,}\s/.test(x) || x.length < 6 || !/[가-힣]/.test(x)) continue;
+        st.push(x);
+      }
+    }
+    return { ing, st };
+  }
+  async function importRecipe(btn) {
+    const msg = $("#my-fmsg"), m = $("#my-url").value.match(/https?:\/\/[^\s<>"'`]+/);
+    if (!m) { msg.textContent = "레시피 주소를 먼저 붙여 넣어야 함"; return; }
+    let u = m[0];
+    if (/(^|\.)youtube\.com|youtu\.be/.test(new URL(u).hostname)) {
+      msg.innerHTML = "<i>유튜브는 자동으로 못 가져옴</i> · 유튜브가 외부 접근을 막아 영상·설명·댓글을 읽을 수 없음. 설명란의 재료를 복사해 아래에 붙여 넣기 바람.";
+      return;
+    }
+    u = u.replace(/^https?:\/\/blog\.naver\.com\//, "https://m.blog.naver.com/");
+    btn.disabled = true; msg.textContent = "가져오는 중… (최대 30초)";
+    try {
+      let name = "", base = 0, t = 0, ing = [], st = [];
+      const ld = findLd(await readUrl(u, true));
+      if (ld) {
+        name = strip(ld.name);
+        ing = [].concat(ld.recipeIngredient || []).map(strip).filter(Boolean);
+        st = ldSteps(ld.recipeInstructions);
+        base = parseInt(String([].concat(ld.recipeYield || "")[0]).match(/\d+/) || 0, 10);
+        t = isoMin(ld.totalTime) || isoMin(ld.cookTime) + isoMin(ld.prepTime);
+      }
+      // 재료에 분량이 빠졌거나 내용이 없으면 본문에서 다시 찾음
+      if (ing.filter(x => QTY.test(x)).length < ing.length / 2 || !st.length) {
+        const p = mdParse(await readUrl(u, false));
+        if (p.ing.length && (ing.filter(x => QTY.test(x)).length < ing.length / 2 || !ing.length)) ing = p.ing;
+        if (!st.length) st = p.st;
+      }
+      if (!ing.length && !st.length) { msg.innerHTML = "<i>이 페이지에서 재료·조리 순서를 찾지 못함</i> · 직접 붙여 넣기 바람."; return; }
+      const nIn = $("#my-n");
+      if (!nIn.value.trim() && name) nIn.value = name.replace(/\s*레시피.*$/, "").slice(0, 40);
+      if (base >= 1 && base <= 20) $("#my-base").value = base;
+      if (t >= 1 && t <= 300) $("#my-t").value = t;
+      if (ing.length) $("#my-ing").value = ing.join("\n");
+      if (st.length) $("#my-st").value = st.map((x, i) => `${i + 1}. ${x}`).join("\n");
+      myPreview();
+      msg.innerHTML = `<b>재료 ${ing.length}가지 · 조리 ${st.length}단계 가져옴</b> · 저장 전에 내용 확인 바람${st.length ? "" : " (조리 순서는 못 찾음)"}`;
+    } catch (e) {
+      msg.innerHTML = `<i>가져오기 실패</i> · 사이트가 막았거나 응답이 늦음(${esc(e.name === "AbortError" ? "시간 초과" : e.message)}). 직접 붙여 넣기 바람.`;
+    } finally { btn.disabled = false; }
   }
   // 붙여 넣은 재료가 어떻게 인식되는지 바로 보여 줌
   function myPreview() {
@@ -1690,6 +1800,7 @@ input[type=range] { width: 100%; accent-color: var(--gold); height: 32px; }
     else if (a === "my-new") openMy(null, b.dataset.n || "");
     else if (a === "my-edit") openMy(id);
     else if (a === "my-close") closeSheet("#my");
+    else if (a === "my-fetch") importRecipe(b);
     else if (a === "my-del") { if (b.dataset.sure) delMy(id); else { b.dataset.sure = "1"; b.textContent = "한 번 더 누르면 지움"; } }
     else if (a === "swapslot") swapSlots(+b.dataset.i, b.dataset.m, +b.dataset.j, b.dataset.n);
     else if (a === "close-swap") closeSheet("#swap");

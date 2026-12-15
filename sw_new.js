@@ -1,4 +1,4 @@
-const CACHE = 'meal-v1';
+const CACHE = 'meal-v2';
 const SHELL = ['./index_new.html', './manifest_new.webmanifest', './icon-192_new.png', './icon-512_new.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k))))); self.clients.claim(); });
